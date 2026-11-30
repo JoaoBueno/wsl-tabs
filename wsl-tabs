@@ -1,0 +1,774 @@
+#!/usr/bin/python3 -I
+"""wsl-tabs - restores your Windows Terminal tabs after a reboot or crash.
+
+Every WSL tab in Windows Terminal is the session leader of a /dev/pts. A
+systemd --user timer saves a "snapshot" of them every 30 minutes: working
+directory, foreground command, Windows Terminal profile, position in the
+window and, when a Claude Code session runs inside, its session id. After a
+reboot, a WSL update, an overheating shutdown or closing Windows Terminal,
+`wsl-tabs -r` reopens what is missing: Claude Code tabs with
+`claude --resume`, shells in their directory, and the command that was
+running goes to the tab's history (it is never re-run on its own).
+
+License: MIT
+"""
+import base64, glob, json, os, pwd, re, shlex, signal, subprocess, sys, tempfile, time
+
+VERSION = "1.0.0"
+HOME = os.path.expanduser("~")
+UID = os.getuid()
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "wsl-tabs")
+SNAPS = os.path.join(STATE, "snapshots")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "wsl-tabs", "config")
+SELF = os.path.realpath(__file__)
+
+
+# ---------------------------------------------------------------- config / i18n
+
+def read_config():
+    cfg = {}
+    try:
+        with open(CONFIG) as f:
+            for line in f:
+                k, sep, v = line.partition("=")
+                if sep and not k.strip().startswith("#"):
+                    cfg[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return cfg
+
+
+CFG = read_config()
+try:
+    KEEP = max(1, int(CFG.get("keep", 50)))
+except ValueError:
+    KEEP = 50
+
+
+def pick_lang():
+    """WSL_TABS_LANG > config `lang` > LC_ALL/LC_MESSAGES/LANG > English.
+    WSL usually runs with LANG=C.UTF-8, so install.sh writes `lang` from the
+    Windows display language."""
+    for v in (os.environ.get("WSL_TABS_LANG"), CFG.get("lang"), os.environ.get("LC_ALL"),
+              os.environ.get("LC_MESSAGES"), os.environ.get("LANG")):
+        if v and not v.startswith(("C", "POSIX")):
+            return "pt" if v.lower().startswith("pt") else "en"
+    return "en"
+
+
+LANG = pick_lang()
+
+MSG = {
+    "no_snaps": ("No snapshots saved yet (wsl-tabs --snapshot).",
+                 "Nenhum retrato salvo ainda (wsl-tabs --foto)."),
+    "list_head": ("Saved snapshots: {n} of {total} (newest first; time = last seen):",
+                  "Retratos salvos: {n} de {total} (mais recente primeiro; hora = última vez visto):"),
+    "list_more": ("To see more: wsl-tabs -l 20, or wsl-tabs -l all",
+                  "Para ver mais: wsl-tabs -l 20, ou wsl-tabs -l todos"),
+    "list_hint": ("To reopen: wsl-tabs -r (newest) or -p (pick one)",
+                  "Para reabrir: wsl-tabs -u (o mais recente) ou -e (escolher)"),
+    "which": ("Which snapshot? [1] ", "Qual retrato? [1] "),
+    "cancelled": ("Cancelled.", "Cancelado."),
+    "nothing": ("Nothing to restore: everything in the snapshot from {when} is already open.",
+                "Nada para retomar: tudo o que está no retrato de {when} já está aberto."),
+    "older": ("There are {n} saved snapshots; to use an older one: wsl-tabs -p",
+              "Há {n} retratos salvos; para usar um anterior: wsl-tabs -e"),
+    "pending": ("Tabs from the snapshot of {when} that are not open now:",
+                "Abas do retrato de {when} que não estão abertas agora:"),
+    "was_running": ("was running", "rodava"),
+    "gone_dir": ("(directory no longer exists: {cwd})", "(pasta não existe mais: {cwd})"),
+    "ask": ("Reopen? [Y = all / n = none / numbers, e.g. 1 3] ",
+            "Reabrir? [S = todas / n = nenhuma / números, ex.: 1 3] "),
+    "bad_numbers": ("No valid number.", "Nenhum número válido."),
+    "later": ("OK. To restore later: wsl-tabs -r", "Ok. Para retomar depois: wsl-tabs -u"),
+    "opening": ("Opening tabs...", "Abrindo abas..."),
+    "retrying": ("  {n} tab(s) did not open; trying again...",
+                 "  {n} aba(s) não abriram; tentando de novo..."),
+    "opened": ("opened", "aberta"),
+    "failed": ("FAILED", "FALHOU"),
+    "try_again": ("To try again: wsl-tabs -r", "Para tentar de novo: wsl-tabs -u"),
+    "status": ("{n} snapshots saved; the newest is from {when}.",
+               "{n} retratos salvos; o mais recente é de {when}."),
+    "status_none": ("No snapshots saved yet.", "Nenhum retrato salvo ainda."),
+    "unknown": ("wsl-tabs: unknown option: {opt}", "wsl-tabs: opção desconhecida: {opt}"),
+    "cmd_notice": ("\nBefore the crash this tab was running:\n  {cmd}\n(press the up arrow to run it again)\n",
+                   "\nAntes da queda esta aba rodava:\n  {cmd}\n(seta para cima para repetir)\n"),
+    "datefmt": ("%m/%d %H:%M", "%d/%m %H:%M"),
+    "yes": (("", "y", "yes"), ("", "s", "sim", "y", "yes")),
+    "all_words": (("all",), ("todos", "tudo", "all")),
+}
+
+HELP = ("""\
+wsl-tabs - restores your Windows Terminal tabs after a reboot or crash
+
+  -l, --list [N]      list saved snapshots (default 10; "all" = {keep})
+  -p, --pick [N]      pick a snapshot and reopen what is missing
+  -r, --restore       reopen what is missing from the newest snapshot (-y: don't ask)
+  -s, --snapshot      save a snapshot now
+  --details           how it works
+""", """\
+wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
+
+  -l, --listar [N]    lista os retratos salvos (padrão 10; "todos" = {keep})
+  -e, --escolher [N]  escolhe um retrato e reabre o que falta
+  -u, --ultimo        reabre o que falta do último retrato (-y: sem perguntar)
+  -f, --foto          salva um retrato agora
+  --detalhes          explica como funciona
+""")
+
+DETAILS = ("""\
+wsl-tabs - restores your Windows Terminal tabs after a reboot or crash
+
+Saves "snapshots" of the WSL tabs open in Windows Terminal (directory, Claude
+Code session, running command, color profile, position) and reopens them
+after Windows reboots, WSL updates or Windows Terminal is closed.
+
+AT THE "Reopen?" PROMPT
+  Enter or Y    reopen all
+  n             reopen none
+  1 3           reopen only tabs 1 and 3
+
+HOW EACH TAB COMES BACK
+  Claude Code   in the directory where claude was started, with
+                claude --resume of the same conversation
+  plain shell   in the directory it was in
+  command       in its directory, with the command in the history (up
+                arrow). It is NOT run on its own.
+  an idle shell in your home directory is not reopened.
+
+AUTOMATIC
+  - A snapshot is saved every 30 minutes (systemd timer), only when
+    something changed. The newest {keep} are kept.
+  - Tab order is read from Windows Terminal itself (by each tab's title)
+    and tabs reopen in that order.
+  - When you open a terminal with no other tab open, the list shows up by
+    itself (once per snapshot).
+  - Ignored: Docker Desktop's shell, VS Code terminals, tmux/screen panes
+    and terminals created by programs (e.g. AI agents) inside a tab.
+
+OTHER
+  wsl-tabs --json        print the current snapshot as JSON (diagnostics)
+  Snapshots: {snaps}/
+  Config:    {config}  (lang=en|pt, keep=N)
+  Timer:     systemctl --user status wsl-tabs-snapshot.timer
+""", """\
+wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
+
+Guarda "retratos" das abas do WSL abertas no Windows Terminal (pasta, sessão
+do Claude Code, comando que estava rodando, perfil de cores, posição) e as
+reabre quando o Windows reinicia, o WSL atualiza ou o Windows Terminal é
+fechado.
+
+NA PERGUNTA "Reabrir?"
+  Enter ou S    reabre todas
+  n             não reabre nenhuma
+  1 3           reabre só as abas 1 e 3
+
+COMO CADA ABA VOLTA
+  Claude Code   na pasta onde o claude foi iniciado, com claude --resume
+                da mesma conversa
+  shell comum   na pasta em que estava
+  comando       na pasta, com o comando no histórico (seta para cima).
+                Ele NÃO é executado sozinho.
+  shell vazio na home não é reaberto.
+
+AUTOMÁTICO
+  - Um retrato é salvo a cada 30 minutos (timer do systemd), só se algo
+    mudou. São guardados os {keep} mais recentes.
+  - A ordem das abas é lida do próprio Windows Terminal (pelo título de
+    cada aba) e elas reabrem nessa ordem.
+  - Ao abrir um terminal sem nenhuma outra aba aberta, a lista aparece
+    sozinha (uma vez para cada retrato).
+  - Ficam de fora: o shell do Docker Desktop, terminais do VS Code, painéis
+    de tmux/screen e terminais criados por programas (ex.: agentes de IA)
+    dentro de uma aba.
+
+OUTROS
+  wsl-tabs --json        mostra o retrato atual em JSON (diagnóstico)
+  Retratos:     {snaps}/
+  Configuração: {config}  (lang=en|pt, keep=N)
+  Timer:        systemctl --user status wsl-tabs-snapshot.timer
+""")
+
+
+def _(key, **kw):
+    m = MSG[key][LANG == "pt"]
+    return m.format(**kw) if kw and isinstance(m, str) else m
+
+
+def when(path):
+    return time.strftime(_("datefmt"), time.localtime(os.path.getmtime(path)))
+
+
+# ---------------------------------------------------------------- /proc helpers
+
+def read_stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            s = f.read()
+    except OSError:
+        return None
+    rp = s.rfind(")")
+    r = s[rp + 2:].split()
+    return {"comm": s[s.find("(") + 1:rp], "ppid": int(r[1]), "pgrp": int(r[2]),
+            "sid": int(r[3]), "tty": int(r[4]), "tpgid": int(r[5]), "start": r[19]}
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        return shlex.join(args) if args else None
+    except OSError:
+        return None
+
+
+def environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return dict(v.split(b"=", 1) for v in f.read().split(b"\0") if b"=" in v)
+    except OSError:
+        return {}
+
+
+def cwd_of(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def own_processes():
+    procs = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if os.stat(f"/proc/{d}").st_uid != UID:
+                    continue
+            except OSError:
+                continue
+            st = read_stat(int(d))
+            if st:
+                procs[int(d)] = st
+    return procs
+
+
+# ---------------------------------------------------------------- snapshot
+
+def take(order=True):
+    procs = own_processes()
+
+    def ancestors(pid):
+        seen = set()
+        while pid in procs and pid not in seen:
+            seen.add(pid)
+            yield pid
+            pid = procs[pid]["ppid"]
+
+    # A tab is the session leader of a /dev/pts (majors 136-143) started by
+    # WSL itself (its parent is root's Relay/login, so not in `procs`) on
+    # behalf of Windows Terminal (WT_SESSION in its environment). This leaves
+    # out Docker Desktop's sh (no WT_SESSION), tmux/screen/ssh panes and ptys
+    # created by programs running inside a tab (parent is a user process).
+    tabs, wt_sessions = {}, {}
+    for pid, st in procs.items():
+        if st["sid"] != pid or not (136 <= (st["tty"] >> 8) & 0xFFF <= 143):
+            continue
+        env = environ(pid)
+        if st["ppid"] in procs or b"WT_SESSION" not in env:
+            continue
+        # VS Code started from a tab inherits its WT_SESSION/WT_PROFILE_ID and
+        # then opens its own terminals/servers in WSL
+        if env.get(b"TERM_PROGRAM") == b"vscode" or any(k.startswith(b"VSCODE_") for k in env):
+            continue
+        # WT_SESSION is unique per tab: when repeated, the newer one inherited it
+        owner = wt_sessions.get(env[b"WT_SESSION"])
+        if owner is not None:
+            if int(procs[owner]["start"]) <= int(st["start"]):
+                continue
+            tabs.pop(owner, None)
+        wt_sessions[env[b"WT_SESSION"]] = pid
+        tab = {"pid": pid, "start": int(st["start"]), "cwd": cwd_of(pid), "cmd": None,
+               "profile": env.get(b"WT_PROFILE_ID", b"").decode() or None, "claude": None}
+        fg = st["tpgid"]
+        if fg > 0 and fg != st["pgrp"] and fg in procs and fg != os.getpgrp():
+            c = cmdline(fg)
+            if c and "wsl-tabs" not in c:
+                tab["cmd"] = c
+        tabs[pid] = tab
+
+    loose = attach_claude(procs, ancestors, tabs)
+    result = sorted(list(tabs.values()) + loose, key=lambda t: t["start"])
+    return {"version": 3, "taken": time.time(), "tabs": order_like_wt(result) if order else result}
+
+
+# ---------------------------------------------------------------- Claude Code integration
+# Reads Claude Code's own (undocumented) session registry. If its format
+# changes, tabs are still saved; they just reopen as plain shells.
+
+CLAUDE_SESSIONS = os.path.join(HOME, ".claude/sessions")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
+
+
+def attach_claude(procs, ancestors, tabs):
+    loose = []
+    try:
+        names = os.listdir(CLAUDE_SESSIONS)
+    except OSError:
+        return loose
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(CLAUDE_SESSIONS, name)) as f:
+                s = json.load(f)
+            pid, sid = s.get("pid"), s["sessionId"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if s.get("kind") != "interactive" or pid not in procs \
+                or procs[pid]["start"] != str(s.get("procStart")) \
+                or "claude" not in (cmdline(pid) or ""):   # stale file from an earlier boot, PID reused
+            continue
+        if any(procs[a]["comm"] == "claude" for a in ancestors(procs[pid]["ppid"])):
+            continue   # Claude started by another Claude (an agent): not your tab
+        c = {"sessionId": sid, "name": s.get("name"), "startedAt": s.get("startedAt", 0)}
+        leader = next((a for a in ancestors(pid) if a in tabs), None)
+        if leader is None:   # e.g. inside tmux: still worth reopening as a tab
+            loose.append({"pid": pid, "start": int(procs[pid]["start"]), "cwd": s.get("cwd"), "cmd": None,
+                          "profile": environ(pid).get(b"WT_PROFILE_ID", b"").decode() or None, "claude": c})
+        elif tabs[leader]["claude"] is None or c["startedAt"] > tabs[leader]["claude"]["startedAt"]:
+            tabs[leader]["claude"] = c
+            tabs[leader]["cwd"] = s.get("cwd")   # claude --resume needs the directory it started in
+            tabs[leader]["cmd"] = None
+    return loose
+
+
+def claude_title(c, cwd):
+    """customTitle (/rename) > aiTitle > registry name > directory"""
+    custom = ai = None
+    sid = c["sessionId"]
+    try:
+        dirs = os.listdir(CLAUDE_PROJECTS)
+    except OSError:
+        dirs = []
+    for d in dirs:
+        p = os.path.join(CLAUDE_PROJECTS, d, sid + ".jsonl")
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                for line in f:
+                    if b'"custom-title"' in line or b'"ai-title"' in line:
+                        try:
+                            e = json.loads(line)
+                        except ValueError:
+                            continue
+                        if e.get("type") == "custom-title":
+                            custom = e.get("customTitle") or custom
+                        elif e.get("type") == "ai-title":
+                            ai = e.get("aiTitle") or ai
+            break
+    return custom or ai or c.get("name") or os.path.basename(cwd or "")
+
+
+# ---------------------------------------------------------------- Windows side
+
+def win_root():
+    """where C:\\ is mounted (usually /mnt/c)"""
+    try:
+        r = subprocess.run(["wslpath", "-u", "C:\\"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().rstrip("/")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "/mnt/c"
+
+
+def powershell(script, timeout=20):
+    exe = os.path.join(win_root(), "Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+    try:
+        r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                           capture_output=True, timeout=timeout, cwd=win_root())
+        return r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+# WSL can't see where a tab sits in Windows Terminal, so we ask the window
+# through UI Automation and match each tab title to one of our tabs.
+PS_TABS = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$cls = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
+$tab = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+$w = 0
+foreach ($win in $A::RootElement.FindAll('Children', $cls)) {
+  $w++
+  foreach ($t in $win.FindAll('Descendants', $tab)) { "$w`t" + $t.Current.Name }
+}
+"""
+
+
+def wt_titles():
+    """[(window, title)] in Windows Terminal's order"""
+    out = []
+    for line in powershell(PS_TABS).splitlines():
+        w, _sep, name = line.rstrip("\r").partition("\t")
+        if w.isdigit():
+            out.append((int(w), norm_title(name)))
+    return out
+
+
+def norm_title(s):
+    # Claude puts a status glyph in front (✳, spinner)
+    return re.sub(r"^\W\s+", "", s.strip()).strip().casefold()
+
+
+def short(p):
+    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+
+
+def possible_titles(t):
+    cwd = t.get("cwd") or ""
+    if t.get("claude"):
+        c = t["claude"]
+        return {norm_title(x) for x in (claude_title(c, cwd), c.get("name")) if x}
+    # bash's default title on Ubuntu: user@host: ~/dir
+    return {norm_title(f"{pwd.getpwuid(UID).pw_name}@{os.uname().nodename}: {short(cwd)}"),
+            norm_title(os.path.basename(cwd))}
+
+
+def order_like_wt(tabs):
+    """sort by the real position in Windows Terminal; a tab whose title
+    matches nothing stays right after the tab opened before it"""
+    order = wt_titles()
+    if not order:
+        return tabs
+    titles = [possible_titles(t) for t in tabs]
+    pos = {}
+    for i, (w, name) in enumerate(order):
+        for j in range(len(tabs)):
+            if j not in pos and name in titles[j]:
+                pos[j] = (w, i)
+                break
+    keys, last = [], (0, -1)
+    for j in range(len(tabs)):
+        if j in pos:
+            last = pos[j]
+            keys.append((pos[j], 0, j))
+        else:
+            keys.append((last, 1, j))
+    for k, t in zip(keys, tabs):
+        t["wt_pos"] = list(k[0]) if k[1] == 0 else None
+    return [t for _k, t in sorted(zip(keys, tabs), key=lambda x: x[0])]
+
+
+def wt_settings():
+    """(visible profiles, default profile) from Windows Terminal's settings.json"""
+    root = win_root()
+    files = glob.glob(f"{root}/Users/*/AppData/Local/Packages/Microsoft.WindowsTerminal*/LocalState/settings.json") \
+        + glob.glob(f"{root}/Users/*/AppData/Local/Microsoft/Windows Terminal/settings.json")
+    found = []
+    for f in files:
+        try:
+            t = open(f, encoding="utf-8-sig").read()
+            t = re.sub(r"^\s*//.*$", "", t, flags=re.M)      # comments
+            t = re.sub(r",(\s*[}\]])", r"\1", t)            # trailing commas
+            d = json.loads(t)
+        except (OSError, ValueError):
+            continue
+        visible = {p.get("guid") for p in d.get("profiles", {}).get("list", []) if not p.get("hidden")}
+        if os.environ.get("WT_PROFILE_ID") in visible:
+            return visible, d.get("defaultProfile")
+        found.append((visible, d.get("defaultProfile")))
+    return found[0] if len(found) == 1 else (None, None)
+
+
+def choose_profile(saved, visible, default):
+    """saved profile > this tab's profile > WT default, skipping hidden ones
+    (e.g. the auto-generated distro profile, without the user's colors)"""
+    for p in (saved, os.environ.get("WT_PROFILE_ID"), default):
+        if p and (visible is None or p in visible):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- storage
+
+def worth(t):
+    """worth reopening (an idle shell in $HOME is not)"""
+    return bool(t.get("claude") or t.get("cmd") or (t.get("cwd") and t["cwd"] != HOME))
+
+
+def key(snap):
+    # order matters: moving a tab produces a new snapshot
+    return [(t.get("cwd") or "", (t.get("claude") or {}).get("sessionId") or "", t.get("cmd") or "")
+            for t in snap["tabs"] if worth(t)]
+
+
+def snapshots():
+    try:
+        return sorted(os.path.join(SNAPS, n) for n in os.listdir(SNAPS) if n.endswith(".json"))
+    except OSError:
+        return []
+
+
+def load(p):
+    with open(p) as f:
+        return json.load(f)
+
+
+def save_snapshot():
+    os.makedirs(SNAPS, exist_ok=True)
+    snap = take()
+    if not any(worth(t) for t in snap["tabs"]):
+        return   # nothing open: never bury the last useful snapshot
+    all_ = snapshots()
+    if all_:
+        try:
+            if key(load(all_[-1])) == key(snap):
+                os.utime(all_[-1])   # same content: just bump "last seen"
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+    fd, tmp = tempfile.mkstemp(dir=SNAPS, prefix=".snap.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(snap, f)
+    os.replace(tmp, os.path.join(SNAPS, time.strftime("%Y%m%d-%H%M%S") + ".json"))
+    for old in snapshots()[:-KEEP]:
+        os.remove(old)
+
+
+# ---------------------------------------------------------------- commands
+
+def how_many():
+    """optional number after -l/-p: 20, or "all" """
+    a = sys.argv[2].lower() if len(sys.argv) > 2 else ""
+    if a in MSG["all_words"][0] + MSG["all_words"][1] + ("-a", "--all"):
+        return KEEP
+    return int(a) if a.isdigit() and int(a) > 0 else 10
+
+
+def print_snapshots(all_, n=10):
+    recent = all_[-n:][::-1]
+    print("\n" + _("list_head", n=len(recent), total=len(all_)))
+    for i, p in enumerate(recent, 1):
+        try:
+            tabs = [t for t in load(p)["tabs"] if worth(t)]
+        except (OSError, ValueError, KeyError):
+            tabs = []
+        names = ", ".join(dict.fromkeys(os.path.basename(t.get("cwd") or "?") for t in tabs))
+        if len(names) > 60:
+            names = names[:60].rsplit(", ", 1)[0] + ", …"
+        nc = sum(1 for t in tabs if t.get("claude"))
+        print(f"  {i:>2}. {when(p)}  {nc:>2} claude + {len(tabs) - nc:>2} shell  ({names})")
+    return recent
+
+
+def cmd_list():
+    all_ = snapshots()
+    if not all_:
+        print(_("no_snaps"))
+        return
+    if len(print_snapshots(all_, how_many())) < len(all_):
+        print("\n" + _("list_more"))
+    print("\n" + _("list_hint"))
+
+
+def restore(mode):
+    """mode: latest | yes | pick | on-start"""
+    os.makedirs(STATE, exist_ok=True)
+    all_ = snapshots()
+    if not all_:
+        if mode != "on-start":
+            print(_("no_snaps"))
+        return
+    chosen = all_[-1]
+    if mode == "pick":
+        recent = print_snapshots(all_, how_many())
+        try:
+            chosen = recent[int(input(_("which")).strip() or "1") - 1]
+        except (ValueError, IndexError, EOFError, KeyboardInterrupt):
+            print(_("cancelled"))
+            return
+    now = take(order=False)
+    mine = os.getsid(0)   # leader of the tab this runs in
+
+    if mode == "on-start":
+        # only ask when no other tab has been open for more than 10s (tabs
+        # opened together, e.g. by Windows Terminal itself, don't count)
+        st = read_stat(mine)
+        limit = int(st["start"]) - 10 * os.sysconf("SC_CLK_TCK") if st else 0
+        if any(t["pid"] != mine and t["start"] < limit for t in now["tabs"]):
+            return
+        mark = os.path.join(STATE, ".asked-" + os.path.basename(chosen))
+        try:   # mkdir is atomic: each snapshot is offered only once
+            os.mkdir(mark)
+        except FileExistsError:
+            return
+        for n in os.listdir(STATE):
+            p = os.path.join(STATE, n)
+            if n.startswith(".asked-") and p != mark:
+                os.rmdir(p)
+
+    snap = load(chosen)
+    open_claude = {t["claude"]["sessionId"] for t in now["tabs"] if t.get("claude")}
+    shells = {(t["cwd"], t["cmd"]) for t in now["tabs"] if not t.get("claude") and t["pid"] != mine}
+    pending, skipped = [], []
+    for t in snap["tabs"]:
+        if not worth(t):
+            continue
+        if t.get("claude") and t["claude"]["sessionId"] in open_claude:
+            continue
+        if not t.get("claude") and (t.get("cwd"), t.get("cmd")) in shells:
+            continue
+        if not t.get("cwd") or not os.path.isdir(t["cwd"]):
+            skipped.append(t)
+            continue
+        title = claude_title(t["claude"], t["cwd"]) if t.get("claude") else os.path.basename(t["cwd"])
+        t["title"] = title.replace(";", ",")   # ";" separates commands in wt.exe
+        pending.append(t)
+
+    if not pending:
+        if mode != "on-start":
+            print(_("nothing", when=when(chosen)))
+            if mode != "pick" and len(all_) > 1:
+                print(_("older", n=len(all_)))
+        return
+
+    print("\n" + _("pending", when=when(chosen)))
+    for i, t in enumerate(pending, 1):
+        kind = "claude" if t.get("claude") else "shell "
+        extra = f"  ({_('was_running')}: {t['cmd'][:50]})" if t.get("cmd") else ""
+        print(f"  {i}. [{kind}] {t['title'][:40]:<40} {short(t['cwd'])}{extra}")
+    for t in skipped:
+        print("     " + _("gone_dir", cwd=t.get("cwd")))
+    print()
+    if mode != "yes":
+        try:
+            r = input(_("ask")).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            r = "n"
+        if r in _("yes"):
+            pass
+        elif r.replace(",", " ").replace(" ", "").isdigit():
+            picked = {int(x) for x in r.replace(",", " ").split()}
+            pending = [t for i, t in enumerate(pending, 1) if i in picked]
+            if not pending:
+                print(_("bad_numbers"))
+                return
+        else:
+            print(_("later"))
+            return
+    open_tabs(pending)
+
+
+def open_tabs(pending):
+    # each new tab reads its own entry from this file: no escaping through wt.exe
+    lst = os.path.join(STATE, ".restoring.json")
+    with open(lst, "w") as f:
+        json.dump(pending, f)
+    for old in glob.glob(lst + ".ok.*"):
+        os.remove(old)
+    distro = os.environ.get("WSL_DISTRO_NAME", "Ubuntu")
+    visible, default = wt_settings()
+
+    def launch(i, t, pause):
+        # without -p, WT maps "wsl.exe -d <distro>" to the distro's hidden
+        # auto-generated profile (no user color scheme)
+        prof = choose_profile(t.get("profile"), visible, default)
+        subprocess.run(["wt.exe", "-w", "0", "new-tab"] + (["-p", prof] if prof else [])
+                       + ["--title", t["title"], "wsl.exe", "-d", distro, "--cd", t["cwd"], "--",
+                          "bash", "-lic", shlex.join([SELF, "--run-tab", lst, str(i)])],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(pause)   # wt.exe drops tabs when called too quickly
+
+    def missing(wait):
+        # each tab creates <list>.ok.<i> when it starts (--run-tab)
+        end = time.time() + wait
+        while True:
+            m = [i for i in range(len(pending)) if not os.path.exists(f"{lst}.ok.{i}")]
+            if not m or time.time() > end:
+                return m
+            time.sleep(0.5)
+
+    print(_("opening"))
+    for i, t in enumerate(pending):
+        launch(i, t, 1.0)
+    failed = missing(20)
+    if failed:
+        print(_("retrying", n=len(failed)))
+        for i in failed:
+            launch(i, pending[i], 2.0)
+        failed = missing(20)
+    for i, t in enumerate(pending):
+        print(f"  {_('failed') if i in failed else _('opened')}: {t['title']}")
+    if failed:
+        print(_("try_again"))
+
+
+def run_tab(lst, i):
+    """runs inside each reopened tab"""
+    open(f"{lst}.ok.{i}", "w").close()   # tell `restore` this tab came up
+    t = json.load(open(lst))[int(i)]
+    env = dict(os.environ)
+    if t.get("claude"):
+        # the tab stays open with a shell after claude exits
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            subprocess.run(["claude", "--resume", t["claude"]["sessionId"]],
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        except OSError as e:
+            print(f"wsl-tabs: claude: {e}", file=sys.stderr)
+        signal.signal(signal.SIGINT, old)
+    elif t.get("cmd"):
+        print(_("cmd_notice", cmd=t["cmd"]), flush=True)
+        env["WSL_TABS_CMD"] = t["cmd"]   # ~/.bashrc puts it in the history
+    sys.stdout.flush()
+    os.execvpe("bash", ["bash", "-i"], env)
+
+
+def show_help(details=False):
+    text = (DETAILS if details else HELP)[LANG == "pt"]
+    print(text.format(keep=KEEP, snaps=short(SNAPS), config=short(CONFIG)), end="")
+    all_ = snapshots()
+    print("\n" + (_("status", n=len(all_), when=when(all_[-1])) if all_ else _("status_none")))
+
+
+def main():
+    args = sys.argv[1:]
+    opt = args[0] if args else ""
+    if opt in ("-r", "--restore", "-u", "--ultimo", "--último", "--ultima") and "-y" in args[1:]:
+        opt = "-y"
+    if opt in ("-s", "--snapshot", "-f", "--foto"):
+        save_snapshot()
+    elif opt == "--json":
+        json.dump(take(), sys.stdout, indent=2, ensure_ascii=False)
+        print()
+    elif opt in ("-l", "--list", "--listar", "--lista"):
+        cmd_list()
+    elif opt in ("-p", "--pick", "-e", "--escolher"):
+        restore("pick")
+    elif opt in ("-r", "--restore", "-u", "--ultimo", "--último", "--ultima"):
+        restore("latest")
+    elif opt in ("-y", "--yes"):
+        restore("yes")
+    elif opt == "--on-start":
+        restore("on-start")
+    elif opt == "--run-tab" and len(args) == 3:
+        run_tab(args[1], args[2])
+    elif opt in ("", "-h", "--help", "help", "ajuda", "--ajuda"):
+        show_help()
+    elif opt in ("--details", "--detalhes"):
+        show_help(details=True)
+    elif opt in ("-V", "--version"):
+        print(f"wsl-tabs {VERSION}")
+    else:
+        print(_("unknown", opt=opt) + "\n", file=sys.stderr)
+        show_help()
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

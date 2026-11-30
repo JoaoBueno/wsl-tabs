@@ -1,0 +1,6 @@
+[Unit]
+Description=Snapshot of the Windows Terminal WSL tabs (wsl-tabs)
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@/wsl-tabs --snapshot

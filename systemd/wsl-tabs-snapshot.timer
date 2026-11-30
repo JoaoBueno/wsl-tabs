@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot of the Windows Terminal WSL tabs every 30 minutes (wsl-tabs)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

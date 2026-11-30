@@ -51,7 +51,7 @@ Só abas de verdade do Windows Terminal são salvas. Ficam de fora:
 Requisitos: WSL 2 com systemd ativo, Windows Terminal, Python 3.8+.
 
 ```bash
-git clone <este repositório> ~/wsl-tabs
+git clone https://github.com/JoaoBueno/wsl-tabs.git ~/wsl-tabs
 cd ~/wsl-tabs
 ./install.sh
 ```

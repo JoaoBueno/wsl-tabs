@@ -52,7 +52,7 @@ Only real Windows Terminal tabs are saved. These are left out:
 Requirements: WSL 2 with systemd enabled, Windows Terminal, Python 3.8+.
 
 ```bash
-git clone <this repo> ~/wsl-tabs
+git clone https://github.com/JoaoBueno/wsl-tabs.git ~/wsl-tabs
 cd ~/wsl-tabs
 ./install.sh
 ```

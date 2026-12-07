@@ -11,8 +11,8 @@ Windows Terminal by accident, everything is gone. Windows Terminal's own
 not help after a crash.
 
 `wsl-tabs` takes a small snapshot of your tabs every 30 minutes and, after the
-reboot, reopens what is missing, in the same order, with the same color
-profile:
+reboot, reopens what is missing, in the same order, with the same profile and
+tab color:
 
 ```
 $ wsl-tabs -r
@@ -99,10 +99,15 @@ Portuguese aliases work too: `-e/--escolher`, `-u/--ultimo`, `-f/--foto`,
 - **Tab order:** WSL cannot see tab positions, so `wsl-tabs` asks the Windows
   Terminal window through UI Automation (PowerShell, ~1 s) and matches each
   tab title to a tab.
+- **Tab colors:** a color picked from the tab menu lives only in Windows
+  Terminal's memory, so `wsl-tabs` renders the window (`PrintWindow`) and
+  reads each tab's pixels (unselected tabs are drawn at 30% opacity, which
+  is undone). If the window is minimized or the mouse is over a tab, the
+  color from the previous snapshot is kept. Tabs reopen with `--tabColor`.
 - **Snapshots:** `~/.local/state/wsl-tabs/snapshots/`, one JSON file per
   change; the newest 50 are kept. An empty state never replaces a useful
   snapshot.
-- **Reopening:** `wt.exe -w 0 new-tab -p <profile> wsl.exe --cd <dir> …`. Each
+- **Reopening:** `wt.exe -w 0 new-tab -p <profile> --tabColor <color> wsl.exe --cd <dir> …`. Each
   new tab reports back, and tabs that Windows Terminal dropped are retried
   once.
 

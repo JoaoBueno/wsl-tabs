@@ -14,7 +14,7 @@ License: MIT
 """
 import base64, glob, json, os, pwd, re, shlex, signal, subprocess, sys, tempfile, time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HOME = os.path.expanduser("~")
 UID = os.getuid()
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "wsl-tabs")
@@ -120,7 +120,7 @@ DETAILS = ("""\
 wsl-tabs - restores your Windows Terminal tabs after a reboot or crash
 
 Saves "snapshots" of the WSL tabs open in Windows Terminal (directory, Claude
-Code session, running command, color profile, position) and reopens them
+Code session, running command, profile, tab color, position) and reopens them
 after Windows reboots, WSL updates or Windows Terminal is closed.
 
 AT THE "Reopen?" PROMPT
@@ -140,7 +140,8 @@ AUTOMATIC
   - A snapshot is saved every 30 minutes (systemd timer), only when
     something changed. The newest {keep} are kept.
   - Tab order is read from Windows Terminal itself (by each tab's title)
-    and tabs reopen in that order.
+    and tabs reopen in that order, with the same tab color (also read
+    from the window, since Windows Terminal keeps it only in memory).
   - When you open a terminal with no other tab open, the list shows up by
     itself (once per snapshot).
   - Ignored: Docker Desktop's shell, VS Code terminals, tmux/screen panes
@@ -155,7 +156,7 @@ OTHER
 wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
 
 Guarda "retratos" das abas do WSL abertas no Windows Terminal (pasta, sessão
-do Claude Code, comando que estava rodando, perfil de cores, posição) e as
+do Claude Code, comando que estava rodando, perfil, cor da aba, posição) e as
 reabre quando o Windows reinicia, o WSL atualiza ou o Windows Terminal é
 fechado.
 
@@ -176,7 +177,8 @@ AUTOMÁTICO
   - Um retrato é salvo a cada 30 minutos (timer do systemd), só se algo
     mudou. São guardados os {keep} mais recentes.
   - A ordem das abas é lida do próprio Windows Terminal (pelo título de
-    cada aba) e elas reabrem nessa ordem.
+    cada aba) e elas reabrem nessa ordem, com a mesma cor de aba (também
+    lida da janela, já que o Windows Terminal só guarda a cor na memória).
   - Ao abrir um terminal sem nenhuma outra aba aberta, a lista aparece
     sozinha (uma vez para cada retrato).
   - Ficam de fora: o shell do Docker Desktop, terminais do VS Code, painéis
@@ -395,27 +397,124 @@ def powershell(script, timeout=20):
 
 # WSL can't see where a tab sits in Windows Terminal, so we ask the window
 # through UI Automation and match each tab title to one of our tabs.
+# Tab colors picked from the tab menu live only in WT's memory, so we also
+# render the window (PrintWindow) and read each tab's pixels.
 PS_TABS = r"""
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$col = $true
+try {
+  Add-Type -AssemblyName System.Drawing
+  Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class WslTabs {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+}
+'@
+  [WslTabs]::SetProcessDPIAware() | Out-Null
+} catch { $col = $false }
 $A = [System.Windows.Automation.AutomationElement]
 $cls = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
 $tab = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+$SIP = [System.Windows.Automation.SelectionItemPattern]::Pattern
+function px($x, $y) {
+  $x = [int]$x; $y = [int]$y - $r.T; $x -= $r.L
+  if ($x -ge 0 -and $y -ge 0 -and $x -lt $bmp.Width -and $y -lt $bmp.Height) {
+    '{0:x6}' -f ($bmp.GetPixel($x, $y).ToArgb() -band 0xffffff) } else { '-' }
+}
 $w = 0
 foreach ($win in $A::RootElement.FindAll('Children', $cls)) {
   $w++
-  foreach ($t in $win.FindAll('Descendants', $tab)) { "$w`t" + $t.Current.Name }
+  $tabs = @($win.FindAll('Descendants', $tab))
+  $bmp = $null
+  if ($col -and $tabs.Count) {
+    try {
+      $h = [IntPtr]$win.Current.NativeWindowHandle
+      if (-not [WslTabs]::IsIconic($h)) {
+        $r = New-Object WslTabs+RECT; [WslTabs]::GetWindowRect($h, [ref]$r) | Out-Null
+        $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+        $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+        $ok = [WslTabs]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+        if (-not $ok) { $bmp = $null }
+        $o = New-Object WslTabs+POINT; [WslTabs]::ClientToScreen($h, [ref]$o) | Out-Null
+        $m = New-Object WslTabs+POINT; [WslTabs]::GetCursorPos([ref]$m) | Out-Null
+      }
+    } catch { $bmp = $null }
+  }
+  if ($bmp) {
+    # tab row background (drag area left of the caption buttons) and terminal
+    # background (padding under the tab row)
+    $b0 = $tabs[0].Current.BoundingRectangle; $s = $b0.Height / 32
+    "W`t$w`t" + (px ($r.R - 150 * $s - 12) ($b0.Y + $b0.Height / 2)) + "`t" + (px ($o.X + 3 * $s) ($b0.Bottom + 3 * $s))
+  } else { "W`t$w`t-`t-" }
+  foreach ($t in $tabs) {
+    $b = $t.Current.BoundingRectangle
+    $sel = 0; try { if ($t.GetCurrentPattern($SIP).Current.IsSelected) { $sel = 1 } } catch {}
+    $hov = 0; $p = '-'
+    if ($bmp) {
+      if ($m.X -ge $b.Left -and $m.X -lt $b.Right -and $m.Y -ge $b.Top -and $m.Y -lt $b.Bottom) { $hov = 1 }
+      $y1 = $b.Y + $b.Height * 0.2; $y2 = $b.Y + $b.Height / 2
+      $p = @((px ($b.X + $b.Width * 0.3) $y1), (px ($b.X + $b.Width * 0.5) $y1), (px ($b.X + $b.Width * 0.7) $y1),
+             (px ($b.X + 6 * $s) $y2), (px ($b.X + $b.Width * 0.4) $y1)) -join ','
+    }
+    "T`t$w`t$sel`t$hov`t$p`t" + $t.Current.Name
+  }
 }
 """
 
+# the colors in WT's tab color menu (XAML named colors)
+WT_PALETTE = ["dc143c", "4682b4", "3cb371", "ff8c00", "c71585", "1e90ff", "32cd32", "ffff00",
+              "8a2be2", "6a5acd", "00ff00", "d2b48c", "ff00ff", "00ffff", "708090", "000000"]
+DESELECTED_ALPHA = 77 / 255   # WT draws unselected tabs at 30% over the tab row
 
-def wt_titles():
-    """[(window, title)] in Windows Terminal's order"""
-    out = []
+
+def rgb(h):
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def tab_color(sel, hover, pixels, row_bg, term_bg):
+    """'#rrggbb', '' (no color) or None (could not tell)"""
+    seen = [p for p in pixels.split(",") if re.fullmatch(r"[0-9a-f]{6}", p)]
+    if hover or not seen:
+        return None
+    p = max(set(seen), key=seen.count)
+    if sel:
+        if term_bg == "-":
+            return None
+        return "" if p == term_bg else "#" + p
+    if row_bg == "-":
+        return None
+    if p == row_bg:
+        return ""
+    a = DESELECTED_ALPHA
+    c = [(x - (1 - a) * b) / a for x, b in zip(rgb(p), rgb(row_bg))]
+    if any(v < -8 or v > 263 for v in c):
+        return None    # not a tab color over this background
+    c = [min(255, max(0, round(v))) for v in c]
+    for name in WT_PALETTE:
+        if max(abs(u - v) for u, v in zip(c, rgb(name))) <= 6:
+            return "#" + name
+    return "#%02x%02x%02x" % tuple(c)
+
+
+def wt_tabs():
+    """[(window, title, color)] in Windows Terminal's order"""
+    out, wins = [], {}
     for line in powershell(PS_TABS).splitlines():
-        w, _sep, name = line.rstrip("\r").partition("\t")
-        if w.isdigit():
-            out.append((int(w), norm_title(name)))
+        f = line.rstrip("\r").split("\t", 5)
+        if f[0] == "W" and len(f) == 4 and f[1].isdigit():
+            wins[int(f[1])] = (f[2], f[3])
+        elif f[0] == "T" and len(f) == 6 and f[1].isdigit():
+            w = int(f[1])
+            color = tab_color(f[2] == "1", f[3] == "1", f[4], *wins.get(w, ("-", "-")))
+            out.append((w, norm_title(f[5]), color))
     return out
 
 
@@ -438,18 +537,27 @@ def possible_titles(t):
             norm_title(os.path.basename(cwd))}
 
 
+def trimmed_match(name, t):
+    """bash with PROMPT_DIRTRIM titles a tab "user@host: /last/dirs" """
+    if t.get("claude") or ": " not in name:
+        return False
+    tail = name.split(": ", 1)[1]
+    return tail.startswith("/") and short(t.get("cwd") or "").casefold().endswith(tail)
+
+
 def order_like_wt(tabs):
     """sort by the real position in Windows Terminal; a tab whose title
     matches nothing stays right after the tab opened before it"""
-    order = wt_titles()
+    order = wt_tabs()
     if not order:
         return tabs
     titles = [possible_titles(t) for t in tabs]
     pos = {}
-    for i, (w, name) in enumerate(order):
+    for i, (w, name, color) in enumerate(order):
         for j in range(len(tabs)):
-            if j not in pos and name in titles[j]:
+            if j not in pos and (name in titles[j] or trimmed_match(name, tabs[j])):
                 pos[j] = (w, i)
+                tabs[j]["color"] = color
                 break
     keys, last = [], (0, -1)
     for j in range(len(tabs)):
@@ -502,8 +610,8 @@ def worth(t):
 
 def key(snap):
     # order matters: moving a tab produces a new snapshot
-    return [(t.get("cwd") or "", (t.get("claude") or {}).get("sessionId") or "", t.get("cmd") or "")
-            for t in snap["tabs"] if worth(t)]
+    return [(t.get("cwd") or "", (t.get("claude") or {}).get("sessionId") or "", t.get("cmd") or "",
+             t.get("color") or "") for t in snap["tabs"] if worth(t)]
 
 
 def snapshots():
@@ -526,7 +634,14 @@ def save_snapshot():
     all_ = snapshots()
     if all_:
         try:
-            if key(load(all_[-1])) == key(snap):
+            last = load(all_[-1])
+            # color unreadable now (window minimized, mouse over the tab):
+            # keep what the same tab had before
+            had = {(t.get("pid"), t.get("start")): t.get("color") for t in last["tabs"]}
+            for t in snap["tabs"]:
+                if t.get("color") is None:
+                    t["color"] = had.get((t["pid"], t["start"]))
+            if key(last) == key(snap):
                 os.utime(all_[-1])   # same content: just bump "last seen"
                 return
         except (OSError, ValueError, KeyError):
@@ -640,7 +755,7 @@ def restore(mode):
     for i, t in enumerate(pending, 1):
         kind = "claude" if t.get("claude") else "shell "
         extra = f"  ({_('was_running')}: {t['cmd'][:50]})" if t.get("cmd") else ""
-        print(f"  {i}. [{kind}] {t['title'][:40]:<40} {short(t['cwd'])}{extra}")
+        print(f"  {i:>2}. [{kind}] {swatch(t.get('color'))}{t['title'][:40]:<40} {short(t['cwd'])}{extra}")
     for t in skipped:
         print("     " + _("gone_dir", cwd=t.get("cwd")))
     print()
@@ -664,6 +779,16 @@ def restore(mode):
     open_tabs(pending)
 
 
+def swatch(color):
+    """a dot in the tab's color, when the terminal can show it"""
+    if not sys.stdout.isatty():
+        return ""
+    if not re.fullmatch(r"#[0-9a-f]{6}", color or ""):
+        return "  "
+    r, g, b = rgb(color[1:])
+    return f"\033[38;2;{r};{g};{b}m\u25cf\033[0m "
+
+
 def open_tabs(pending):
     # each new tab reads its own entry from this file: no escaping through wt.exe
     lst = os.path.join(STATE, ".restoring.json")
@@ -678,7 +803,9 @@ def open_tabs(pending):
         # without -p, WT maps "wsl.exe -d <distro>" to the distro's hidden
         # auto-generated profile (no user color scheme)
         prof = choose_profile(t.get("profile"), visible, default)
+        color = t.get("color") or ""
         subprocess.run(["wt.exe", "-w", "0", "new-tab"] + (["-p", prof] if prof else [])
+                       + (["--tabColor", color] if re.fullmatch(r"#[0-9a-f]{6}", color) else [])
                        + ["--title", t["title"], "wsl.exe", "-d", distro, "--cd", t["cwd"], "--",
                           "bash", "-lic", shlex.join([SELF, "--run-tab", lst, str(i)])],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

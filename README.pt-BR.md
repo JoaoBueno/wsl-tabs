@@ -11,7 +11,8 @@ se atualiza ou você fecha o Windows Terminal sem querer, tudo se perde. O
 quando a janela é fechada normalmente, então não ajuda depois de uma queda.
 
 O `wsl-tabs` tira um retrato das suas abas a cada 30 minutos e, depois do
-reboot, reabre o que falta, na mesma ordem e com o mesmo perfil de cores:
+reboot, reabre o que falta, na mesma ordem, com o mesmo perfil e a mesma cor
+de aba:
 
 ```
 $ wsl-tabs -u
@@ -98,9 +99,15 @@ As opções em inglês também funcionam: `-p/--pick`, `-r/--restore`,
 - **Ordem das abas:** o WSL não enxerga a posição das abas, então o
   `wsl-tabs` pergunta à janela do Windows Terminal via UI Automation
   (PowerShell, ~1 s) e associa cada título a uma aba.
+- **Cores das abas:** a cor escolhida no menu da aba só existe na memória do
+  Windows Terminal, então o `wsl-tabs` renderiza a janela (`PrintWindow`) e
+  lê os pixels de cada aba (abas não selecionadas são desenhadas com 30% de
+  opacidade, o que é desfeito na conta). Se a janela estiver minimizada ou
+  o mouse estiver sobre uma aba, fica a cor do retrato anterior. As abas
+  reabrem com `--tabColor`.
 - **Retratos:** `~/.local/state/wsl-tabs/snapshots/`, um JSON por mudança;
   ficam os 50 mais recentes. Um estado vazio nunca substitui um retrato útil.
-- **Reabertura:** `wt.exe -w 0 new-tab -p <perfil> wsl.exe --cd <pasta> …`.
+- **Reabertura:** `wt.exe -w 0 new-tab -p <perfil> --tabColor <cor> wsl.exe --cd <pasta> …`.
   Cada aba nova avisa que abriu, e as que o Windows Terminal perdeu são
   reabertas uma vez.
 

@@ -804,10 +804,10 @@ def open_tabs(pending):
         # auto-generated profile (no user color scheme)
         prof = choose_profile(t.get("profile"), visible, default)
         color = t.get("color") or ""
-        subprocess.run(["wt.exe", "-w", "0", "new-tab"] + (["-p", prof] if prof else [])
+        subprocess.run(["wt.exe", "-w", os.environ.get("WSL_TABS_WINDOW") or "0", "new-tab"] + (["-p", prof] if prof else [])
                        + (["--tabColor", color] if re.fullmatch(r"#[0-9a-f]{6}", color) else [])
                        + ["--title", t["title"], "wsl.exe", "-d", distro, "--cd", t["cwd"], "--",
-                          "bash", "-lic", shlex.join([SELF, "--run-tab", lst, str(i)])],
+                          "bash", "-lic", f"WSL_TABS_LANG={LANG} " + shlex.join([SELF, "--run-tab", lst, str(i)])],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(pause)   # wt.exe drops tabs when called too quickly
 

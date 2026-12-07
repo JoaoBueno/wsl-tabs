@@ -4,6 +4,8 @@
 
 *[Leia em português](README.pt-BR.md)*
 
+![wsl-tabs demo](docs/demo.gif)
+
 If you live in a dozen WSL tabs (or several Claude Code sessions) and Windows
 reboots for an update, the PC overheats, WSL updates itself or you close
 Windows Terminal by accident, everything is gone. Windows Terminal's own

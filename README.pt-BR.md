@@ -4,6 +4,8 @@
 
 *[Read in English](README.md)*
 
+![wsl-tabs demo](docs/demo.gif)
+
 Se você trabalha com várias abas do WSL (ou várias sessões do Claude Code) e
 o Windows reinicia para atualizar, o PC desliga por superaquecimento, o WSL
 se atualiza ou você fecha o Windows Terminal sem querer, tudo se perde. O

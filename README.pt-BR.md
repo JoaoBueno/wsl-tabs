@@ -81,12 +81,46 @@ wsl-tabs -l [N|todos]    lista os retratos salvos (padrão 10)
 wsl-tabs -e [N|todos]    escolhe um retrato e reabre o que falta
 wsl-tabs -u [-y]         reabre o que falta do retrato mais recente
 wsl-tabs -f              salva um retrato agora
+wsl-tabs -g NOME [-x]    guarda as abas de um trabalho com um nome (-x: e fecha)
+wsl-tabs -a [NOME]       reabre um trabalho guardado (sem nome: escolher da lista)
+wsl-tabs --esquecer NOME apaga um trabalho guardado
 wsl-tabs --detalhes      explica como funciona
 wsl-tabs --json          mostra o retrato atual (diagnóstico)
 ```
 
 As opções em inglês também funcionam: `-p/--pick`, `-r/--restore`,
-`-s/--snapshot`, `--list`, `--details`.
+`-s/--snapshot`, `--list`, `--details`, `-o/--open`, `--save`, `--forget`.
+
+## Trabalhos guardados
+
+Os retratos protegem contra quedas. Os trabalhos guardados servem para
+estacionar um trabalho hoje e retomá-lo outro dia:
+
+```
+$ wsl-tabs -g parser -x
+
+Abas abertas (marcadas: mesma cor desta aba):
+  [x]  1. [claude] ● Corrigir regressão do parser  ~/src/parser
+  [x]  2. [shell ] ● parser                        ~/src/parser  (rodava: cargo watch)
+  [ ]  3. [claude] ● Notas da versão 2.4           ~/src/app
+
+Guardar as marcadas como "parser" e fechá-las? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n = cancelar]
+```
+
+Uma semana depois, `wsl-tabs -a parser` traz essas abas de volta (mesma
+ordem, cores e conversas do Claude Code). `wsl-tabs -a` lista o que está
+guardado.
+
+- **Quais abas vêm marcadas:** as que vieram desse trabalho antes; senão, as
+  da mesma cor da aba de onde você rodou (então dê a cada trabalho uma cor de
+  aba); senão, as do mesmo repositório git. Digite números para marcar ou
+  desmarcar, Enter para guardar.
+- Guardar de novo com o mesmo nome substitui. Trabalhos guardados nunca são
+  apagados sozinhos (`wsl-tabs --esquecer NOME` apaga).
+- O `-x` fecha as abas pelo botão de fechar de cada uma (UI Automation).
+- O próprio Claude Code apaga conversas paradas há mais de
+  `cleanupPeriodDays` (padrão 30) dias; aumente em `~/.claude/settings.json`
+  se for estacionar trabalhos por mais tempo.
 
 ## Como funciona
 

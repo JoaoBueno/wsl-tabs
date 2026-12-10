@@ -14,11 +14,13 @@ License: MIT
 """
 import base64, glob, json, os, pwd, re, shlex, signal, subprocess, sys, tempfile, time
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOME = os.path.expanduser("~")
 UID = os.getuid()
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "wsl-tabs")
 SNAPS = os.path.join(STATE, "snapshots")
+GROUPS = os.path.join(STATE, "saved")             # wsl-tabs -g NAME
+MEMBERS = os.path.join(GROUPS, ".members.json")   # WT_SESSION -> saved project
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "wsl-tabs", "config")
 SELF = os.path.realpath(__file__)
 
@@ -93,6 +95,43 @@ MSG = {
     "unknown": ("wsl-tabs: unknown option: {opt}", "wsl-tabs: opção desconhecida: {opt}"),
     "cmd_notice": ("\nBefore the crash this tab was running:\n  {cmd}\n(press the up arrow to run it again)\n",
                    "\nAntes da queda esta aba rodava:\n  {cmd}\n(seta para cima para repetir)\n"),
+    "g_need_name": ("Give the project a name: wsl-tabs -g NAME",
+                    "Dê um nome ao trabalho: wsl-tabs -g NOME"),
+    "g_head": ("Open tabs ({how}):", "Abas abertas ({how}):"),
+    "g_by_name": ('marked: the ones that came from "{name}"', 'marcadas: as que vieram de "{name}"'),
+    "g_by_color": ("marked: same color as this tab", "marcadas: mesma cor desta aba"),
+    "g_by_dir": ("marked: same project folder as this tab", "marcadas: mesma pasta de projeto desta aba"),
+    "g_by_this": ("marked: this tab", "marcada: esta aba"),
+    "g_by_none": ("mark the ones to save", "marque as que entram"),
+    "g_replaces": ('This replaces "{name}" saved on {when}.', 'Isto substitui o "{name}" guardado em {when}.'),
+    "g_ask": ('Save the marked tabs as "{name}"? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n = cancel] ',
+              'Guardar as marcadas como "{name}"? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n = cancelar] '),
+    "g_ask_x": ('Save the marked tabs as "{name}" and close them? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n = cancel] ',
+                'Guardar as marcadas como "{name}" e fechá-las? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n = cancelar] '),
+    "g_no_tabs": ("No tab worth saving is open.", "Nenhuma aba que valha guardar está aberta."),
+    "g_none_marked": ("No tab marked.", "Nenhuma aba marcada."),
+    "g_saved": ('Saved "{name}": {n} tab(s). To reopen: wsl-tabs -o {name}',
+                'Guardado "{name}": {n} aba(s). Para reabrir: wsl-tabs -a {name}'),
+    "g_cleanup": ("Note: Claude Code deletes conversations idle for more than {days} days\n"
+                  "(cleanupPeriodDays in ~/.claude/settings.json).",
+                  "Atenção: o Claude Code apaga conversas paradas há mais de {days} dias\n"
+                  "(cleanupPeriodDays em ~/.claude/settings.json)."),
+    "g_closing": ("Closing {n} tab(s)...", "Fechando {n} aba(s)..."),
+    "g_not_found": ("  not found in Windows Terminal, its programs were ended: {title}",
+                    "  não achei no Windows Terminal, os programas dela foram encerrados: {title}"),
+    "g_list_head": ("Saved projects:", "Trabalhos guardados:"),
+    "g_none": ("No saved projects yet (wsl-tabs -g NAME).", "Nenhum trabalho guardado ainda (wsl-tabs -g NOME)."),
+    "g_which": ("Which project? [1] ", "Qual trabalho? [1] "),
+    "g_unknown": ('No saved project named "{name}".', 'Nenhum trabalho guardado com o nome "{name}".'),
+    "g_pending": ('Tabs of "{name}" (saved on {when}) that are not open now:',
+                  'Abas de "{name}" (guardado em {when}) que não estão abertas agora:'),
+    "g_all_open": ('Everything in "{name}" is already open.', 'Tudo o que está em "{name}" já está aberto.'),
+    "g_color_used": ("Note: {dot}this color is already used by other open tabs (change it in the tab menu if you like).",
+                     "Atenção: {dot}esta cor já está em uso em outras abas abertas (dá para trocar no menu da aba)."),
+    "g_later": ("OK. To reopen later: wsl-tabs -o {name}", "Ok. Para reabrir depois: wsl-tabs -a {name}"),
+    "g_forgot": ('Forgot "{name}".', '"{name}" esquecido.'),
+    "g_hint": ("Reopen: wsl-tabs -o NAME    forget: wsl-tabs --forget NAME",
+               "Reabrir: wsl-tabs -a NOME    esquecer: wsl-tabs --esquecer NOME"),
     "datefmt": ("%m/%d %H:%M", "%d/%m %H:%M"),
     "yes": (("", "y", "yes"), ("", "s", "sim", "y", "yes")),
     "all_words": (("all",), ("todos", "tudo", "all")),
@@ -105,6 +144,8 @@ wsl-tabs - restores your Windows Terminal tabs after a reboot or crash
   -p, --pick [N]      pick a snapshot and reopen what is missing
   -r, --restore       reopen what is missing from the newest snapshot (-y: don't ask)
   -s, --snapshot      save a snapshot now
+  -g, --save NAME     save a project's tabs under a name (-x: and close them)
+  -o, --open [NAME]   reopen a saved project (no name: list them to choose)
   --details           how it works
 """, """\
 wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
@@ -113,6 +154,8 @@ wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
   -e, --escolher [N]  escolhe um retrato e reabre o que falta
   -u, --ultimo        reabre o que falta do último retrato (-y: sem perguntar)
   -f, --foto          salva um retrato agora
+  -g, --guardar NOME  guarda as abas de um trabalho com um nome (-x: e fecha)
+  -a, --abrir [NOME]  reabre um trabalho guardado (sem nome: lista para escolher)
   --detalhes          explica como funciona
 """)
 
@@ -146,6 +189,20 @@ AUTOMATIC
     itself (once per snapshot).
   - Ignored: Docker Desktop's shell, VS Code terminals, tmux/screen panes
     and terminals created by programs (e.g. AI agents) inside a tab.
+
+SAVED PROJECTS (park a project today, pick it up another day)
+  wsl-tabs -g NAME       lists the open tabs with the project's tabs marked
+                         and saves them under NAME (same name: replaces).
+                         Marked: tabs that came from NAME before; otherwise
+                         tabs with the same color as this tab; otherwise the
+                         same project folder (git root). Type numbers to
+                         mark or unmark.
+  wsl-tabs -g NAME -x    saves and closes those tabs
+  wsl-tabs -o NAME       reopens them (same order, colors, Claude sessions)
+  wsl-tabs -o            lists the saved projects to choose one
+  wsl-tabs --forget NAME deletes a saved project
+  Saved projects are never deleted on their own. Claude Code itself deletes
+  conversations idle for more than cleanupPeriodDays (default 30).
 
 OTHER
   wsl-tabs --json        print the current snapshot as JSON (diagnostics)
@@ -184,6 +241,20 @@ AUTOMÁTICO
   - Ficam de fora: o shell do Docker Desktop, terminais do VS Code, painéis
     de tmux/screen e terminais criados por programas (ex.: agentes de IA)
     dentro de uma aba.
+
+TRABALHOS GUARDADOS (estacionar um trabalho hoje, retomar outro dia)
+  wsl-tabs -g NOME       lista as abas abertas com as do trabalho marcadas
+                         e guarda com o NOME (mesmo nome: substitui).
+                         Vêm marcadas: as abas que vieram de NOME antes;
+                         senão, as da mesma cor desta aba; senão, as da
+                         mesma pasta de projeto (raiz do git). Digite
+                         números para marcar ou desmarcar.
+  wsl-tabs -g NOME -x    guarda e fecha essas abas
+  wsl-tabs -a NOME       reabre (mesma ordem, cores, sessões do Claude)
+  wsl-tabs -a            lista os trabalhos guardados para escolher
+  wsl-tabs --esquecer NOME  apaga um trabalho guardado
+  Trabalhos guardados nunca são apagados sozinhos. O próprio Claude Code
+  apaga conversas paradas há mais de cleanupPeriodDays (padrão 30) dias.
 
 OUTROS
   wsl-tabs --json        mostra o retrato atual em JSON (diagnóstico)
@@ -291,7 +362,8 @@ def take(order=True):
             tabs.pop(owner, None)
         wt_sessions[env[b"WT_SESSION"]] = pid
         tab = {"pid": pid, "start": int(st["start"]), "cwd": cwd_of(pid), "cmd": None,
-               "profile": env.get(b"WT_PROFILE_ID", b"").decode() or None, "claude": None}
+               "profile": env.get(b"WT_PROFILE_ID", b"").decode() or None, "claude": None,
+               "wt_session": env[b"WT_SESSION"].decode()}
         fg = st["tpgid"]
         if fg > 0 and fg != st["pgrp"] and fg in procs and fg != os.getpgrp():
             c = cmdline(fg)
@@ -301,6 +373,9 @@ def take(order=True):
 
     loose = attach_claude(procs, ancestors, tabs)
     result = sorted(list(tabs.values()) + loose, key=lambda t: t["start"])
+    members = load_members()
+    for t in result:   # which saved project the tab belongs to (wsl-tabs -g)
+        t["group"] = members.get(t.get("wt_session"))
     return {"version": 3, "taken": time.time(), "tabs": order_like_wt(result) if order else result}
 
 
@@ -336,8 +411,10 @@ def attach_claude(procs, ancestors, tabs):
         c = {"sessionId": sid, "name": s.get("name"), "startedAt": s.get("startedAt", 0)}
         leader = next((a for a in ancestors(pid) if a in tabs), None)
         if leader is None:   # e.g. inside tmux: still worth reopening as a tab
+            env = environ(pid)
             loose.append({"pid": pid, "start": int(procs[pid]["start"]), "cwd": s.get("cwd"), "cmd": None,
-                          "profile": environ(pid).get(b"WT_PROFILE_ID", b"").decode() or None, "claude": c})
+                          "profile": env.get(b"WT_PROFILE_ID", b"").decode() or None, "claude": c,
+                          "wt_session": env.get(b"WT_SESSION", b"").decode() or None})
         elif tabs[leader]["claude"] is None or c["startedAt"] > tabs[leader]["claude"]["startedAt"]:
             tabs[leader]["claude"] = c
             tabs[leader]["cwd"] = s.get("cwd")   # claude --resume needs the directory it started in
@@ -389,7 +466,8 @@ def powershell(script, timeout=20):
     enc = base64.b64encode(script.encode("utf-16-le")).decode()
     try:
         r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-                           capture_output=True, timeout=timeout, cwd=win_root())
+                           capture_output=True, timeout=timeout, cwd=win_root(),
+                           stdin=subprocess.DEVNULL)
         return r.stdout.decode("utf-8", "replace")
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -432,11 +510,12 @@ function px($x, $y) {
 $w = 0
 foreach ($win in $A::RootElement.FindAll('Children', $cls)) {
   $w++
+  $hw = $win.Current.NativeWindowHandle
   $tabs = @($win.FindAll('Descendants', $tab))
   $bmp = $null
   if ($col -and $tabs.Count) {
     try {
-      $h = [IntPtr]$win.Current.NativeWindowHandle
+      $h = [IntPtr]$hw
       if (-not [WslTabs]::IsIconic($h)) {
         $r = New-Object WslTabs+RECT; [WslTabs]::GetWindowRect($h, [ref]$r) | Out-Null
         $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
@@ -452,8 +531,8 @@ foreach ($win in $A::RootElement.FindAll('Children', $cls)) {
     # tab row background (drag area left of the caption buttons) and terminal
     # background (padding under the tab row)
     $b0 = $tabs[0].Current.BoundingRectangle; $s = $b0.Height / 32
-    "W`t$w`t" + (px ($r.R - 150 * $s - 12) ($b0.Y + $b0.Height / 2)) + "`t" + (px ($o.X + 3 * $s) ($b0.Bottom + 3 * $s))
-  } else { "W`t$w`t-`t-" }
+    "W`t$w`t" + (px ($r.R - 150 * $s - 12) ($b0.Y + $b0.Height / 2)) + "`t" + (px ($o.X + 3 * $s) ($b0.Bottom + 3 * $s)) + "`t$hw"
+  } else { "W`t$w`t-`t-`t$hw" }
   foreach ($t in $tabs) {
     $b = $t.Current.BoundingRectangle
     $sel = 0; try { if ($t.GetCurrentPattern($SIP).Current.IsSelected) { $sel = 1 } } catch {}
@@ -505,16 +584,19 @@ def tab_color(sel, hover, pixels, row_bg, term_bg):
 
 
 def wt_tabs():
-    """[(window, title, color)] in Windows Terminal's order"""
-    out, wins = [], {}
+    """[(window, index in window, title, color, window handle)] in Windows
+    Terminal's order"""
+    out, wins, count = [], {}, {}
     for line in powershell(PS_TABS).splitlines():
         f = line.rstrip("\r").split("\t", 5)
-        if f[0] == "W" and len(f) == 4 and f[1].isdigit():
-            wins[int(f[1])] = (f[2], f[3])
+        if f[0] == "W" and len(f) == 5 and f[1].isdigit():
+            wins[int(f[1])] = (f[2], f[3], f[4])
         elif f[0] == "T" and len(f) == 6 and f[1].isdigit():
             w = int(f[1])
-            color = tab_color(f[2] == "1", f[3] == "1", f[4], *wins.get(w, ("-", "-")))
-            out.append((w, norm_title(f[5]), color))
+            bg, term, hwnd = wins.get(w, ("-", "-", "0"))
+            color = tab_color(f[2] == "1", f[3] == "1", f[4], bg, term)
+            i = count[w] = count.get(w, -1) + 1
+            out.append((w, i, norm_title(f[5]), color, hwnd))
     return out
 
 
@@ -545,20 +627,29 @@ def trimmed_match(name, t):
     return tail.startswith("/") and short(t.get("cwd") or "").casefold().endswith(tail)
 
 
+def locate(tabs):
+    """{j: (window, index, title, color, window handle)} for each of our tabs
+    whose title matches a Windows Terminal tab"""
+    titles = [possible_titles(t) for t in tabs]
+    pos = {}
+    for found in wt_tabs():
+        for j in range(len(tabs)):
+            if j not in pos and (found[2] in titles[j] or trimmed_match(found[2], tabs[j])):
+                pos[j] = found
+                break
+    return pos
+
+
 def order_like_wt(tabs):
     """sort by the real position in Windows Terminal; a tab whose title
     matches nothing stays right after the tab opened before it"""
-    order = wt_tabs()
-    if not order:
+    found = locate(tabs)
+    if not found:
         return tabs
-    titles = [possible_titles(t) for t in tabs]
     pos = {}
-    for i, (w, name, color) in enumerate(order):
-        for j in range(len(tabs)):
-            if j not in pos and (name in titles[j] or trimmed_match(name, tabs[j])):
-                pos[j] = (w, i)
-                tabs[j]["color"] = color
-                break
+    for j, (w, i, _name, color, _h) in found.items():
+        pos[j] = (w, i)
+        tabs[j]["color"] = color
     keys, last = [], (0, -1)
     for j in range(len(tabs)):
         if j in pos:
@@ -726,11 +817,22 @@ def restore(mode):
             if n.startswith(".asked-") and p != mark:
                 os.rmdir(p)
 
-    snap = load(chosen)
+    pending, skipped = missing_tabs(load(chosen)["tabs"], now, mine)
+    if not pending:
+        if mode != "on-start":
+            print(_("nothing", when=when(chosen)))
+            if mode != "pick" and len(all_) > 1:
+                print(_("older", n=len(all_)))
+        return
+    ask_and_open(pending, skipped, _("pending", when=when(chosen)), mode, _("later"))
+
+
+def missing_tabs(saved, now, mine):
+    """the saved tabs that are not open now, and those whose directory is gone"""
     open_claude = {t["claude"]["sessionId"] for t in now["tabs"] if t.get("claude")}
     shells = {(t["cwd"], t["cmd"]) for t in now["tabs"] if not t.get("claude") and t["pid"] != mine}
     pending, skipped = [], []
-    for t in snap["tabs"]:
+    for t in saved:
         if not worth(t):
             continue
         if t.get("claude") and t["claude"]["sessionId"] in open_claude:
@@ -743,21 +845,19 @@ def restore(mode):
         title = claude_title(t["claude"], t["cwd"]) if t.get("claude") else os.path.basename(t["cwd"])
         t["title"] = title.replace(";", ",")   # ";" separates commands in wt.exe
         pending.append(t)
+    return pending, skipped
 
-    if not pending:
-        if mode != "on-start":
-            print(_("nothing", when=when(chosen)))
-            if mode != "pick" and len(all_) > 1:
-                print(_("older", n=len(all_)))
-        return
 
-    print("\n" + _("pending", when=when(chosen)))
+def ask_and_open(pending, skipped, header, mode, later, notes=()):
+    print("\n" + header)
     for i, t in enumerate(pending, 1):
         kind = "claude" if t.get("claude") else "shell "
         extra = f"  ({_('was_running')}: {t['cmd'][:50]})" if t.get("cmd") else ""
         print(f"  {i:>2}. [{kind}] {swatch(t.get('color'))}{t['title'][:40]:<40} {short(t['cwd'])}{extra}")
     for t in skipped:
         print("     " + _("gone_dir", cwd=t.get("cwd")))
+    for n in notes:
+        print(n)
     print()
     if mode != "yes":
         try:
@@ -774,7 +874,7 @@ def restore(mode):
                 print(_("bad_numbers"))
                 return
         else:
-            print(_("later"))
+            print(later)
             return
     open_tabs(pending)
 
@@ -808,7 +908,7 @@ def open_tabs(pending):
                        + (["--tabColor", color] if re.fullmatch(r"#[0-9a-f]{6}", color) else [])
                        + ["--title", t["title"], "wsl.exe", "-d", distro, "--cd", t["cwd"], "--",
                           "bash", "-lic", f"WSL_TABS_LANG={LANG} " + shlex.join([SELF, "--run-tab", lst, str(i)])],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(pause)   # wt.exe drops tabs when called too quickly
 
     def missing(wait):
@@ -840,6 +940,11 @@ def run_tab(lst, i):
     open(f"{lst}.ok.{i}", "w").close()   # tell `restore` this tab came up
     t = json.load(open(lst))[int(i)]
     env = dict(os.environ)
+    if t.get("group") and env.get("WT_SESSION"):
+        try:
+            set_members({env["WT_SESSION"]: t["group"]})
+        except OSError:
+            pass
     if t.get("claude"):
         # the tab stays open with a shell after claude exits
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -856,6 +961,307 @@ def run_tab(lst, i):
     os.execvpe("bash", ["bash", "-i"], env)
 
 
+# ---------------------------------------------------------------- saved projects (-g / -o)
+# A named set of tabs, parked today and reopened another day. Unlike
+# snapshots they are never rotated out.
+
+def slug(name):
+    return re.sub(r"[^\w.-]+", "-", name.strip()).strip("-.").lower()
+
+
+def group_path(name):
+    return os.path.join(GROUPS, slug(name) + ".json")
+
+
+def groups():
+    try:
+        return sorted(os.path.join(GROUPS, n) for n in os.listdir(GROUPS)
+                      if n.endswith(".json") and not n.startswith("."))
+    except OSError:
+        return []
+
+
+def load_members():
+    try:
+        with open(MEMBERS) as f:
+            m = json.load(f)
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def set_members(changes, keep=None):
+    """WT_SESSION -> project (None removes); keep: drop sessions not in it"""
+    m = load_members()
+    if keep is not None:
+        m = {k: v for k, v in m.items() if k in keep}
+    for k, v in changes.items():
+        if v is None:
+            m.pop(k, None)
+        else:
+            m[k] = v
+    write_json(MEMBERS, m)
+
+
+def git_root(path):
+    p = path or ""
+    while p and p != "/":
+        if os.path.exists(os.path.join(p, ".git")):
+            return p
+        p = os.path.dirname(p)
+    return path
+
+
+def tab_title(t):
+    if t.get("claude"):
+        return claude_title(t["claude"], t.get("cwd") or "")
+    return os.path.basename(t.get("cwd") or "") or "?"
+
+
+def fill_colors(tabs):
+    """color unreadable now (mouse over the tab...): use the last snapshot's"""
+    all_ = snapshots()
+    if not all_:
+        return
+    try:
+        had = {(t.get("pid"), t.get("start")): t.get("color") for t in load(all_[-1])["tabs"]}
+    except (OSError, ValueError, KeyError):
+        return
+    for t in tabs:
+        if t.get("color") is None:
+            t["color"] = had.get((t["pid"], t["start"]))
+
+
+def claude_cleanup_days():
+    try:
+        with open(os.path.join(HOME, ".claude/settings.json")) as f:
+            return int(json.load(f).get("cleanupPeriodDays", 30))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 30
+
+
+def ask_line(prompt):
+    try:
+        return input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "n"
+
+
+def cmd_save(name, close):
+    if not slug(name):
+        print(_("g_need_name"))
+        print_groups()
+        return
+    key_ = slug(name)
+    now = take()
+    fill_colors(now["tabs"])
+    tabs = [t for t in now["tabs"] if worth(t)]
+    if not tabs:
+        print(_("g_no_tabs"))
+        return
+    mine = os.environ.get("WT_SESSION")
+    marked = {j for j, t in enumerate(tabs) if t.get("group") == key_}
+    how = _("g_by_name", name=name)
+    if not marked:
+        how = _("g_by_none")
+        cur = next((t for t in now["tabs"] if mine and t.get("wt_session") == mine), None)
+        free = [j for j, t in enumerate(tabs) if t.get("group") in (None, key_)]
+        if cur and cur.get("color"):
+            marked, how = {j for j in free if tabs[j].get("color") == cur["color"]}, _("g_by_color")
+        elif cur and cur.get("cwd") and cur["cwd"] != HOME:
+            root = git_root(cur["cwd"])
+            marked, how = {j for j in free if git_root(tabs[j].get("cwd")) == root}, _("g_by_dir")
+        if cur in tabs:
+            if not marked:
+                how = _("g_by_this")
+            marked.add(tabs.index(cur))
+    titles = [tab_title(t) for t in tabs]
+    old = group_path(name)
+    while True:
+        print("\n" + _("g_head", how=how))
+        for j, t in enumerate(tabs):
+            kind = "claude" if t.get("claude") else "shell "
+            extra = f"  ({_('was_running')}: {t['cmd'][:40]})" if t.get("cmd") else ""
+            box = "[x]" if j in marked else "[ ]"
+            print(f"  {box} {j + 1:>2}. [{kind}] {swatch(t.get('color'))}{titles[j][:40]:<40} "
+                  f"{short(t.get('cwd') or '?')}{extra}")
+        if os.path.exists(old):
+            try:
+                print("\n" + _("g_replaces", name=name, when=when_ts(load(old).get("saved", 0))))
+            except (OSError, ValueError):
+                pass
+        print()
+        r = ask_line(_("g_ask_x" if close else "g_ask", name=name))
+        if r in _("yes"):
+            break
+        nums = r.replace(",", " ").split()
+        if nums and all(x.isdigit() for x in nums):
+            for x in nums:
+                if 1 <= int(x) <= len(tabs):
+                    marked ^= {int(x) - 1}
+            continue
+        print(_("cancelled"))
+        return
+    if not marked:
+        print(_("g_none_marked"))
+        return
+    chosen = [tabs[j] for j in sorted(marked)]
+    write_json(old, {"version": 3, "name": name, "saved": time.time(),
+                     "tabs": [{k: v for k, v in t.items() if k not in ("wt_session", "group")} for t in chosen]})
+    # remember which open tabs belong to it (and forget the ones unmarked)
+    open_ws = {t.get("wt_session") for t in now["tabs"]}
+    changes = {t["wt_session"]: key_ for t in chosen if t.get("wt_session")}
+    changes.update({t["wt_session"]: None for j, t in enumerate(tabs)
+                    if j not in marked and t.get("group") == key_ and t.get("wt_session")})
+    set_members(changes, keep=open_ws)
+    print(_("g_saved", name=name, n=len(chosen)))
+    if any(t.get("claude") for t in chosen):
+        print(_("g_cleanup", days=claude_cleanup_days()))
+    if close:
+        close_tabs(chosen)
+
+
+PS_CLOSE = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$tab = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+$btn = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, 'CloseButton')
+function norm($s) { ($s.Trim() -replace '^\W\s+', '').Trim().ToLowerInvariant() }
+foreach ($x in @(TARGETS)) {
+  $f = $x -split "`t"
+  $want = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($f[3]))
+  $hit = $null
+  try {
+    $tabs = @($A::FromHandle([IntPtr][long]$f[1]).FindAll('Descendants', $tab))
+    $i = [int]$f[2]
+    if ($i -lt $tabs.Count -and (norm $tabs[$i].Current.Name) -eq $want) { $hit = $tabs[$i] }
+    else { $hit = $tabs | Where-Object { (norm $_.Current.Name) -eq $want } | Select-Object -First 1 }
+    if ($hit) {
+      $hit.FindFirst('Descendants', $btn).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+      "ok`t" + $f[0]; Start-Sleep -Milliseconds 300
+    } else { "miss`t" + $f[0] }
+  } catch { "miss`t" + $f[0] }
+}
+"""
+
+
+def close_tabs(chosen):
+    """click each tab's close button (UI Automation); the tab this runs in last"""
+    print(_("g_closing", n=len(chosen)), flush=True)
+    mine = os.environ.get("WT_SESSION")
+    chosen = sorted(chosen, key=lambda t: t.get("wt_session") == mine)
+    found = locate(chosen)
+    targets, done = [], set()
+    # highest index first, so the others keep their place
+    order = sorted(found, key=lambda j: (chosen[j].get("wt_session") == mine, -found[j][1]))
+    for j in order:
+        w, i, name, _c, hwnd = found[j]
+        b64 = base64.b64encode(name.encode()).decode()
+        targets.append(f'"{j}`t{hwnd}`t{i}`t{b64}"')
+    out = powershell(PS_CLOSE.replace("TARGETS", ", ".join(targets))) if targets else ""
+    for line in out.splitlines():
+        f = line.strip().split("\t")
+        if len(f) == 2 and f[0] == "ok" and f[1].isdigit():
+            done.add(int(f[1]))
+    for j, t in enumerate(chosen):
+        if j not in done:   # not found: end its programs at least
+            print(_("g_not_found", title=tab_title(t)))
+            hang_up(t["pid"])
+
+
+def hang_up(leader):
+    for pid, st in own_processes().items():
+        if st["sid"] == leader:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+
+def when_ts(ts):
+    return time.strftime(_("datefmt"), time.localtime(ts))
+
+
+def print_groups():
+    all_ = groups()
+    if not all_:
+        print(_("g_none"))
+        return []
+    print("\n" + _("g_list_head"))
+    out = []
+    for i, p in enumerate(all_, 1):
+        try:
+            g = load(p)
+        except (OSError, ValueError):
+            continue
+        tabs = g.get("tabs", [])
+        nc = sum(1 for t in tabs if t.get("claude"))
+        dots = "".join(swatch(c).strip() for c in dict.fromkeys(t.get("color") for t in tabs) if c)
+        names = ", ".join(dict.fromkeys(os.path.basename(t.get("cwd") or "?") for t in tabs))
+        if len(names) > 40:
+            names = names[:40].rsplit(", ", 1)[0] + ", …"
+        out.append(p)
+        print(f"  {len(out):>2}. {g.get('name', '?')[:20]:<20} {when_ts(g.get('saved', 0))}  "
+              f"{nc:>2} claude + {len(tabs) - nc:>2} shell  {dots} ({names})")
+    return out
+
+
+def cmd_open(name):
+    if name:
+        path = group_path(name)
+        if not os.path.exists(path):
+            print(_("g_unknown", name=name))
+            print_groups()
+            return
+    else:
+        listed = print_groups()
+        if not listed:
+            return
+        print("\n" + _("g_hint"))
+        try:
+            path = listed[int(ask_line(_("g_which")) or "1") - 1]
+        except (ValueError, IndexError):
+            print(_("cancelled"))
+            return
+    g = load(path)
+    name, key_ = g.get("name") or os.path.basename(path)[:-5], os.path.basename(path)[:-5]
+    os.makedirs(STATE, exist_ok=True)
+    now = take()
+    pending, skipped = missing_tabs(g.get("tabs", []), now, os.getsid(0))
+    if not pending:
+        print(_("g_all_open", name=name))
+        return
+    for t in pending:
+        t["group"] = key_
+    in_use = {t.get("color") for t in now["tabs"] if t.get("color")}
+    notes = [_("g_color_used", dot=swatch(c)) for c in dict.fromkeys(t.get("color") for t in pending)
+             if c and c in in_use]
+    ask_and_open(pending, skipped, _("g_pending", name=name, when=when_ts(g.get("saved", 0))),
+                 "latest", _("g_later", name=name), notes)
+
+
+def cmd_forget(name):
+    path = group_path(name) if slug(name) else ""
+    if not path or not os.path.exists(path):
+        print(_("g_unknown", name=name))
+        print_groups()
+        return
+    os.remove(path)
+    key_ = slug(name)
+    set_members({k: None for k, v in load_members().items() if v == key_})
+    print(_("g_forgot", name=name))
+
+
 def show_help(details=False):
     text = (DETAILS if details else HELP)[LANG == "pt"]
     print(text.format(keep=KEEP, snaps=short(SNAPS), config=short(CONFIG)), end="")
@@ -865,7 +1271,15 @@ def show_help(details=False):
 
 def main():
     args = sys.argv[1:]
+    close = any(a in ("-x", "--close", "--fechar") for a in args)
+    args = [a for a in args if a not in ("-x", "--close", "--fechar")]
     opt = args[0] if args else ""
+    if opt in ("-g", "--save", "--guardar"):
+        return cmd_save(" ".join(args[1:]), close)
+    if opt in ("-o", "-a", "--open", "--abrir"):
+        return cmd_open(" ".join(args[1:]))
+    if opt in ("--forget", "--esquecer"):
+        return cmd_forget(" ".join(args[1:]))
     if opt in ("-r", "--restore", "-u", "--ultimo", "--último", "--ultima") and "-y" in args[1:]:
         opt = "-y"
     if opt in ("-s", "--snapshot", "-f", "--foto"):

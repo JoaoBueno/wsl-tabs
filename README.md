@@ -81,12 +81,45 @@ wsl-tabs -l [N|all]      list saved snapshots (default 10)
 wsl-tabs -p [N|all]      pick a snapshot and reopen what is missing
 wsl-tabs -r [-y]         reopen what is missing from the newest snapshot
 wsl-tabs -s              save a snapshot now
+wsl-tabs -g NAME [-x]    save a project's tabs under a name (-x: and close them)
+wsl-tabs -o [NAME]       reopen a saved project (no name: choose from a list)
+wsl-tabs --forget NAME   delete a saved project
 wsl-tabs --details       how it works
 wsl-tabs --json          print the current snapshot (diagnostics)
 ```
 
 Portuguese aliases work too: `-e/--escolher`, `-u/--ultimo`, `-f/--foto`,
-`--listar`, `--detalhes`.
+`--listar`, `--detalhes`, `-a/--abrir`, `--guardar`, `--esquecer`.
+
+## Saved projects
+
+Snapshots protect you from crashes. Saved projects are for parking a piece of
+work today and picking it up another day:
+
+```
+$ wsl-tabs -g parser -x
+
+Open tabs (marked: same color as this tab):
+  [x]  1. [claude] ● Fix the parser regression     ~/src/parser
+  [x]  2. [shell ] ● parser                        ~/src/parser  (was running: cargo watch)
+  [ ]  3. [claude] ● Release notes for 2.4         ~/src/app
+
+Save the marked tabs as "parser" and close them? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n = cancel]
+```
+
+A week later, `wsl-tabs -o parser` brings those tabs back (same order,
+colors and Claude Code conversations). `wsl-tabs -o` lists what is saved.
+
+- **Which tabs come marked:** the tabs that came from that project before;
+  otherwise those with the same color as the tab you run it from (so give
+  each project its own tab color); otherwise those in the same git
+  repository. Type numbers to mark or unmark, Enter to save.
+- Saving again under the same name replaces it. Saved projects are never
+  deleted on their own (`wsl-tabs --forget NAME` does it).
+- `-x` closes the tabs with each tab's close button (UI Automation).
+- Claude Code itself deletes conversations idle for more than
+  `cleanupPeriodDays` (default 30) days; raise it in `~/.claude/settings.json`
+  if you park projects for longer.
 
 ## How it works
 

@@ -12,7 +12,7 @@ running goes to the tab's history (it is never re-run on its own).
 
 License: MIT
 """
-import base64, glob, json, os, pwd, re, shlex, signal, subprocess, sys, tempfile, time
+import base64, codecs, glob, json, os, pwd, re, select, shlex, signal, subprocess, sys, tempfile, termios, time
 
 VERSION = "1.2.0"
 HOME = os.path.expanduser("~")
@@ -69,7 +69,7 @@ MSG = {
                   "Para ver mais: wsl-tabs -l 20, ou wsl-tabs -l todos"),
     "list_hint": ("To reopen: wsl-tabs -r (newest) or -p (pick one)",
                   "Para reabrir: wsl-tabs -u (o mais recente) ou -e (escolher)"),
-    "which": ("Which snapshot? [1] ", "Qual retrato? [1] "),
+    "which": ("Which snapshot? [1, Esc = quit] ", "Qual retrato? [1, Esc = sair] "),
     "cancelled": ("Cancelled.", "Cancelado."),
     "nothing": ("Nothing to restore: everything in the snapshot from {when} is already open.",
                 "Nada para retomar: tudo o que está no retrato de {when} já está aberto."),
@@ -79,8 +79,8 @@ MSG = {
                 "Abas do retrato de {when} que não estão abertas agora:"),
     "was_running": ("was running", "rodava"),
     "gone_dir": ("(directory no longer exists: {cwd})", "(pasta não existe mais: {cwd})"),
-    "ask": ("Reopen? [Y = all / n = none / numbers, e.g. 1 3] ",
-            "Reabrir? [S = todas / n = nenhuma / números, ex.: 1 3] "),
+    "ask": ("Reopen? [Y = all / n or Esc = none / numbers, e.g. 1 3] ",
+            "Reabrir? [S = todas / n ou Esc = nenhuma / números, ex.: 1 3] "),
     "bad_numbers": ("No valid number.", "Nenhum número válido."),
     "later": ("OK. To restore later: wsl-tabs -r", "Ok. Para retomar depois: wsl-tabs -u"),
     "opening": ("Opening tabs...", "Abrindo abas..."),
@@ -104,10 +104,10 @@ MSG = {
     "g_by_this": ("marked: this tab", "marcada: esta aba"),
     "g_by_none": ("mark the ones to save", "marque as que entram"),
     "g_replaces": ('This replaces "{name}" saved on {when}.', 'Isto substitui o "{name}" guardado em {when}.'),
-    "g_ask": ('Save the marked tabs as "{name}"? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n = cancel] ',
-              'Guardar as marcadas como "{name}"? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n = cancelar] '),
-    "g_ask_x": ('Save the marked tabs as "{name}" and close them? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n = cancel] ',
-                'Guardar as marcadas como "{name}" e fechá-las? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n = cancelar] '),
+    "g_ask": ('Save the marked tabs as "{name}"? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n or Esc = cancel] ',
+              'Guardar as marcadas como "{name}"? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n ou Esc = cancelar] '),
+    "g_ask_x": ('Save the marked tabs as "{name}" and close them? [Y = yes / numbers to mark or unmark, e.g. 3 4 / n or Esc = cancel] ',
+                'Guardar as marcadas como "{name}" e fechá-las? [S = sim / números para marcar ou desmarcar, ex.: 3 4 / n ou Esc = cancelar] '),
     "g_no_tabs": ("No tab worth saving is open.", "Nenhuma aba que valha guardar está aberta."),
     "g_none_marked": ("No tab marked.", "Nenhuma aba marcada."),
     "g_saved": ('Saved "{name}": {n} tab(s). To reopen: wsl-tabs -o {name}',
@@ -121,7 +121,7 @@ MSG = {
                     "  não achei no Windows Terminal, os programas dela foram encerrados: {title}"),
     "g_list_head": ("Saved projects:", "Trabalhos guardados:"),
     "g_none": ("No saved projects yet (wsl-tabs -g NAME).", "Nenhum trabalho guardado ainda (wsl-tabs -g NOME)."),
-    "g_which": ("Which project? [1] ", "Qual trabalho? [1] "),
+    "g_which": ("Which project? [1, Esc = quit] ", "Qual trabalho? [1, Esc = sair] "),
     "g_unknown": ('No saved project named "{name}".', 'Nenhum trabalho guardado com o nome "{name}".'),
     "g_pending": ('Tabs of "{name}" (saved on {when}) that are not open now:',
                   'Abas de "{name}" (guardado em {when}) que não estão abertas agora:'),
@@ -793,8 +793,8 @@ def restore(mode):
     if mode == "pick":
         recent = print_snapshots(all_, how_many())
         try:
-            chosen = recent[int(input(_("which")).strip() or "1") - 1]
-        except (ValueError, IndexError, EOFError, KeyboardInterrupt):
+            chosen = recent[int(ask_line(_("which")) or "1") - 1]
+        except (ValueError, IndexError):
             print(_("cancelled"))
             return
     now = take(order=False)
@@ -860,11 +860,7 @@ def ask_and_open(pending, skipped, header, mode, later, notes=()):
         print(n)
     print()
     if mode != "yes":
-        try:
-            r = input(_("ask")).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            r = "n"
+        r = ask_line(_("ask"))
         if r in _("yes"):
             pass
         elif r.replace(",", " ").replace(" ", "").isdigit():
@@ -1049,11 +1045,51 @@ def claude_cleanup_days():
 
 
 def ask_line(prompt):
+    """the answer, lowercased; "n" for Esc, Ctrl+C or Ctrl+D"""
+    r = read_answer(prompt)
+    return "n" if r is None else r.strip().lower()
+
+
+def read_answer(prompt):
+    """input() that also quits on a bare Esc; None when cancelled"""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    if not os.isatty(fd):
+        line = sys.stdin.readline()
+        return line.rstrip("\n") if line else None
+    old = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)
+    new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+    dec, buf = codecs.getincrementaldecoder("utf-8")("replace"), ""
     try:
-        return input(prompt).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return "n"
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+        while True:
+            b = os.read(fd, 1)
+            if b in (b"\r", b"\n"):
+                print()
+                return buf
+            if b in (b"\x03", b"\x04") or (b == b"\x1b" and not select.select([fd], [], [], 0.05)[0]):
+                print()   # Ctrl+C, Ctrl+D or a bare Esc
+                return None
+            if b == b"\x1b":   # arrow keys and the like: swallow the sequence
+                while select.select([fd], [], [], 0.02)[0]:
+                    os.read(fd, 16)
+                continue
+            if b in (b"\x7f", b"\x08"):
+                if buf:
+                    buf = buf[:-1]
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            ch = dec.decode(b)
+            if ch and ch.isprintable():
+                buf += ch
+                sys.stdout.write(ch)
+                sys.stdout.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 def cmd_save(name, close):
@@ -1312,4 +1348,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:   # Ctrl+C while reading tabs, opening them...
+        print("\n" + _("cancelled"))
+        sys.exit(130)

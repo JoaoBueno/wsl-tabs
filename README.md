@@ -81,6 +81,7 @@ wsl-tabs -l [N|all]      list saved snapshots (default 10)
 wsl-tabs -p [N|all]      pick a snapshot and reopen what is missing
 wsl-tabs -r [-y]         reopen what is missing from the newest snapshot
 wsl-tabs -s              save a snapshot now
+wsl-tabs -P              list saved projects
 wsl-tabs -g NAME [-x]    save a project's tabs under a name (-x: and close them)
 wsl-tabs -o [NAME]       reopen a saved project (no name: choose from a list)
 wsl-tabs --forget NAME   delete a saved project
@@ -89,7 +90,7 @@ wsl-tabs --json          print the current snapshot (diagnostics)
 ```
 
 Portuguese aliases work too: `-e/--escolher`, `-u/--ultimo`, `-f/--foto`,
-`--listar`, `--detalhes`, `-a/--abrir`, `--guardar`, `--esquecer`.
+`--listar`, `--detalhes`, `-t/--trabalhos`, `-a/--abrir`, `--guardar`, `--esquecer`.
 
 ## Saved projects
 

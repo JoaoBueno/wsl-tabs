@@ -14,7 +14,7 @@ License: MIT
 """
 import base64, codecs, glob, json, os, pwd, re, select, shlex, signal, subprocess, sys, tempfile, termios, time
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 HOME = os.path.expanduser("~")
 UID = os.getuid()
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "wsl-tabs")
@@ -92,6 +92,8 @@ MSG = {
     "status": ("{n} snapshots saved; the newest is from {when}.",
                "{n} retratos salvos; o mais recente é de {when}."),
     "status_none": ("No snapshots saved yet.", "Nenhum retrato salvo ainda."),
+    "g_status": ("{n} saved project(s): {names}  (details: wsl-tabs -P)",
+                 "{n} trabalho(s) guardado(s): {names}  (detalhes: wsl-tabs -t)"),
     "unknown": ("wsl-tabs: unknown option: {opt}", "wsl-tabs: opção desconhecida: {opt}"),
     "cmd_notice": ("\nBefore the crash this tab was running:\n  {cmd}\n(press the up arrow to run it again)\n",
                    "\nAntes da queda esta aba rodava:\n  {cmd}\n(seta para cima para repetir)\n"),
@@ -140,22 +142,34 @@ MSG = {
 HELP = ("""\
 wsl-tabs - restores your Windows Terminal tabs after a reboot or crash
 
+Snapshots (taken automatically, all open tabs):
   -l, --list [N]      list saved snapshots (default 10; "all" = {keep})
   -p, --pick [N]      pick a snapshot and reopen what is missing
   -r, --restore       reopen what is missing from the newest snapshot (-y: don't ask)
   -s, --snapshot      save a snapshot now
+
+Saved projects (tabs you put away under a name):
+  -P, --projects      list saved projects
   -g, --save NAME     save a project's tabs under a name (-x: and close them)
   -o, --open [NAME]   reopen a saved project (no name: list them to choose)
+  --forget NAME       delete a saved project
+
   --details           how it works
 """, """\
 wsl-tabs - reabre as abas do Windows Terminal depois de um reboot ou queda
 
+Retratos (automáticos, de todas as abas abertas):
   -l, --listar [N]    lista os retratos salvos (padrão 10; "todos" = {keep})
   -e, --escolher [N]  escolhe um retrato e reabre o que falta
   -u, --ultimo        reabre o que falta do último retrato (-y: sem perguntar)
   -f, --foto          salva um retrato agora
+
+Trabalhos guardados (abas que você guardou com um nome):
+  -t, --trabalhos     lista os trabalhos guardados
   -g, --guardar NOME  guarda as abas de um trabalho com um nome (-x: e fecha)
   -a, --abrir [NOME]  reabre um trabalho guardado (sem nome: lista para escolher)
+  --esquecer NOME     apaga um trabalho guardado
+
   --detalhes          explica como funciona
 """)
 
@@ -200,6 +214,7 @@ SAVED PROJECTS (park a project today, pick it up another day)
   wsl-tabs -g NAME -x    saves and closes those tabs
   wsl-tabs -o NAME       reopens them (same order, colors, Claude sessions)
   wsl-tabs -o            lists the saved projects to choose one
+  wsl-tabs -P            just lists them (bare wsl-tabs shows their names)
   wsl-tabs --forget NAME deletes a saved project
   Saved projects are never deleted on their own. Claude Code itself deletes
   conversations idle for more than cleanupPeriodDays (default 30).
@@ -252,6 +267,7 @@ TRABALHOS GUARDADOS (estacionar um trabalho hoje, retomar outro dia)
   wsl-tabs -g NOME -x    guarda e fecha essas abas
   wsl-tabs -a NOME       reabre (mesma ordem, cores, sessões do Claude)
   wsl-tabs -a            lista os trabalhos guardados para escolher
+  wsl-tabs -t            só lista (wsl-tabs sozinho mostra os nomes)
   wsl-tabs --esquecer NOME  apaga um trabalho guardado
   Trabalhos guardados nunca são apagados sozinhos. O próprio Claude Code
   apaga conversas paradas há mais de cleanupPeriodDays (padrão 30) dias.
@@ -1303,6 +1319,14 @@ def show_help(details=False):
     print(text.format(keep=KEEP, snaps=short(SNAPS), config=short(CONFIG)), end="")
     all_ = snapshots()
     print("\n" + (_("status", n=len(all_), when=when(all_[-1])) if all_ else _("status_none")))
+    names = []
+    for p in groups():
+        try:
+            names.append(load(p).get("name") or os.path.basename(p)[:-5])
+        except (OSError, ValueError):
+            pass
+    if names:
+        print(_("g_status", n=len(names), names=", ".join(names)))
 
 
 def main():
@@ -1314,6 +1338,10 @@ def main():
         return cmd_save(" ".join(args[1:]), close)
     if opt in ("-o", "-a", "--open", "--abrir"):
         return cmd_open(" ".join(args[1:]))
+    if opt in ("-P", "-t", "--projects", "--trabalhos"):
+        if print_groups():
+            print("\n" + _("g_hint"))
+        return
     if opt in ("--forget", "--esquecer"):
         return cmd_forget(" ".join(args[1:]))
     if opt in ("-r", "--restore", "-u", "--ultimo", "--último", "--ultima") and "-y" in args[1:]:

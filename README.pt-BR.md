@@ -81,6 +81,7 @@ wsl-tabs -l [N|todos]    lista os retratos salvos (padrão 10)
 wsl-tabs -e [N|todos]    escolhe um retrato e reabre o que falta
 wsl-tabs -u [-y]         reabre o que falta do retrato mais recente
 wsl-tabs -f              salva um retrato agora
+wsl-tabs -t              lista os trabalhos guardados
 wsl-tabs -g NOME [-x]    guarda as abas de um trabalho com um nome (-x: e fecha)
 wsl-tabs -a [NOME]       reabre um trabalho guardado (sem nome: escolher da lista)
 wsl-tabs --esquecer NOME apaga um trabalho guardado
@@ -89,7 +90,7 @@ wsl-tabs --json          mostra o retrato atual (diagnóstico)
 ```
 
 As opções em inglês também funcionam: `-p/--pick`, `-r/--restore`,
-`-s/--snapshot`, `--list`, `--details`, `-o/--open`, `--save`, `--forget`.
+`-s/--snapshot`, `--list`, `--details`, `-P/--projects`, `-o/--open`, `--save`, `--forget`.
 
 ## Trabalhos guardados
 

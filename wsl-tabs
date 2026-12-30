@@ -14,7 +14,7 @@ License: MIT
 """
 import base64, codecs, glob, json, os, pwd, re, select, shlex, signal, subprocess, sys, tempfile, termios, time
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 HOME = os.path.expanduser("~")
 UID = os.getuid()
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "wsl-tabs")
@@ -733,6 +733,31 @@ def load(p):
         return json.load(f)
 
 
+COLOR_SLACK = 12   # a custom color read off an unselected tab wobbles a few units
+
+
+def near(a, b):
+    ok = re.compile(r"#[0-9a-f]{6}")
+    return bool(ok.fullmatch(a or "") and ok.fullmatch(b or "")) and \
+        max(abs(u - v) for u, v in zip(rgb(a[1:]), rgb(b[1:]))) <= COLOR_SLACK
+
+
+def steady_colors(tabs, prev):
+    """Read colors are approximate (see tab_color): keep what the same tab
+    had in the last snapshot when unreadable now (minimized, mouse over it)
+    or nearly the same, and give tabs with nearly the same color one value,
+    so a wobble neither makes a new snapshot nor splits a project."""
+    had = {(t.get("pid"), t.get("start")): t.get("color") for t in prev}
+    for t in tabs:
+        old = had.get((t.get("pid"), t.get("start")))
+        if t.get("color") is None or near(t["color"], old):
+            t["color"] = old
+    known = [t["color"] for t in tabs if t["color"]] + [c for c in had.values() if c]
+    for t in tabs:
+        if t["color"]:
+            t["color"] = next(k for k in known if k == t["color"] or near(t["color"], k))
+
+
 def save_snapshot():
     os.makedirs(SNAPS, exist_ok=True)
     snap = take()
@@ -742,12 +767,7 @@ def save_snapshot():
     if all_:
         try:
             last = load(all_[-1])
-            # color unreadable now (window minimized, mouse over the tab):
-            # keep what the same tab had before
-            had = {(t.get("pid"), t.get("start")): t.get("color") for t in last["tabs"]}
-            for t in snap["tabs"]:
-                if t.get("color") is None:
-                    t["color"] = had.get((t["pid"], t["start"]))
+            steady_colors(snap["tabs"], last["tabs"])
             if key(last) == key(snap):
                 os.utime(all_[-1])   # same content: just bump "last seen"
                 return
@@ -1039,17 +1059,12 @@ def tab_title(t):
 
 
 def fill_colors(tabs):
-    """color unreadable now (mouse over the tab...): use the last snapshot's"""
     all_ = snapshots()
-    if not all_:
-        return
     try:
-        had = {(t.get("pid"), t.get("start")): t.get("color") for t in load(all_[-1])["tabs"]}
+        prev = load(all_[-1])["tabs"] if all_ else []
     except (OSError, ValueError, KeyError):
-        return
-    for t in tabs:
-        if t.get("color") is None:
-            t["color"] = had.get((t["pid"], t["start"]))
+        prev = []
+    steady_colors(tabs, prev)
 
 
 def claude_cleanup_days():
